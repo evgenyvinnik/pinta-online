@@ -109,7 +109,7 @@ export const SUPPORTED_LOCALES = [
     "code": "kk",
     "name": "қазақ тілі",
     "direction": "ltr",
-    "coverage": 97.1,
+    "coverage": 100,
     "preserved": false
   },
   {
