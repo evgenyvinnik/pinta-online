@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { clipboardHtml } from '../editor/clipboardImage';
+import { canvasToPngBlob } from '../editor/workspacePersistence';
 import { isEditableTarget } from '../editor/shortcuts';
 import type { usePaintEditor } from '../editor/usePaintEditor';
 
@@ -47,8 +49,8 @@ export function useClipboardBridge({ editor, notify, closeMenus }: ClipboardBrid
   );
 
   const pasteImportedImage = useCallback(
-    async (blob: Blob, target: PasteTarget) => {
-      const size = await editor.importClipboardImage(blob);
+    async (blob: Blob, target: PasteTarget, html = '') => {
+      const size = await editor.importClipboardImage(blob, html);
       const effectiveTarget = editor.documents.length ? target : 'new-image';
       if (effectiveTarget !== 'new-image' && (size.width > editor.width || size.height > editor.height)) {
         closeMenus();
@@ -72,7 +74,15 @@ export function useClipboardBridge({ editor, notify, closeMenus }: ClipboardBrid
           const items = await navigator.clipboard.read();
           for (const item of items) {
             const imageType = item.types.find((type) => type.startsWith('image/'));
-            if (imageType) return pasteImportedImage(await item.getType(imageType), target);
+            if (imageType) {
+              const html = item.types.includes('text/html')
+                ? await item
+                    .getType('text/html')
+                    .then((blob) => blob.text())
+                    .catch(() => '')
+                : '';
+              return pasteImportedImage(await item.getType(imageType), target, html);
+            }
           }
         } catch {
           // Permission-restricted browsers can still use Pinta's in-app clipboard.
@@ -110,15 +120,31 @@ export function useClipboardBridge({ editor, notify, closeMenus }: ClipboardBrid
 
   const publishClipboardImage = useCallback(async () => {
     if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') return false;
-    const pending = editor.clipboardPngBlob().then((blob) => {
-      if (!blob) throw new Error('Pinta has no image to publish');
-      return blob;
-    });
+    const image = editor.getClipboardImage();
+    if (!image) return false;
+    const png = canvasToPngBlob(image.canvas);
+    const representations: Record<string, Promise<Blob>> = { 'image/png': png };
+    if (image.selection && (ClipboardItem.supports?.('text/html') ?? true)) {
+      const selection = image.selection;
+      representations['text/html'] = png.then((blob) => clipboardHtml(blob, selection));
+    }
     try {
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pending })]);
+      await navigator.clipboard.write([new ClipboardItem(representations)]);
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      // Some clipboard implementations only accept PNG. Keep image interchange working there.
+      if (
+        !(error instanceof DOMException && ['DataError', 'NotSupportedError'].includes(error.name)) ||
+        !representations['text/html'] ||
+        editor.getClipboardImage() !== image
+      )
+        return false;
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+        return true;
+      } catch {
+        return false;
+      }
     }
   }, [editor]);
 
@@ -142,7 +168,9 @@ export function useClipboardBridge({ editor, notify, closeMenus }: ClipboardBrid
       const target = fallbackPasteTargetRef.current;
       fallbackPasteTargetRef.current = 'current';
       if (image) {
-        void pasteImportedImage(image, target).catch(showEmptyClipboard);
+        void pasteImportedImage(image, target, event.clipboardData?.getData('text/html') ?? '').catch(
+          showEmptyClipboard,
+        );
       } else if (editor.hasClipboard) {
         if (
           editor.documents.length &&

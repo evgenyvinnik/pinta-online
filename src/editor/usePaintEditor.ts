@@ -297,7 +297,6 @@ export function usePaintEditor() {
   const [textEditor, setTextEditor] = useState<TextEditorState | null>(null);
   const [movingPixels, setMovingPixelsState] = useState<FloatingPixelsState | null>(null);
   const floatingPixelsRef = useRef<FloatingPixelsState | null>(movingPixels);
-  const clipboardRef = useRef<HTMLCanvasElement | null>(null);
   const [hasClipboard, setHasClipboard] = useState(false);
   const [clipboardSize, setClipboardSize] = useState({ width: 0, height: 0 });
   const [effectBusy, setEffectBusy] = useState(false);
@@ -1672,7 +1671,7 @@ export function usePaintEditor() {
     deselect,
     copySelection,
     copyMerged,
-    clipboardPngBlob,
+    getClipboardImage,
     importClipboardImage,
     eraseCurrentSelection,
     cutSelection,
@@ -1688,7 +1687,6 @@ export function usePaintEditor() {
     dimensionsRef,
     selectionRef,
     floatingPixelsRef,
-    clipboardRef,
     selection,
     activeLayer,
     primary,
@@ -3074,7 +3072,7 @@ export function usePaintEditor() {
     deselect,
     copySelection,
     copyMerged,
-    clipboardPngBlob,
+    getClipboardImage,
     importClipboardImage,
     cutSelection,
     paste,
