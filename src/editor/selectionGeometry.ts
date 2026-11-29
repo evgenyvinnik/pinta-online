@@ -381,12 +381,16 @@ export function createSelectionMask(selection: ReturnType<typeof normalizeSelect
   return mask;
 }
 
-export function copySelectionToCanvas(source: HTMLCanvasElement, selection: ReturnType<typeof normalizeSelection>) {
-  const output = makeCanvas(selection.width, selection.height);
+export function copySelectionToCanvas(
+  source: HTMLCanvasElement,
+  selection: ReturnType<typeof normalizeSelection>,
+  region: Pick<ReturnType<typeof normalizeSelection>, 'x' | 'y' | 'width' | 'height'> = selection,
+) {
+  const output = makeCanvas(region.width, region.height);
   const context = context2d(output);
-  context.drawImage(source, -selection.x, -selection.y);
+  context.drawImage(source, -region.x, -region.y);
   context.globalCompositeOperation = 'destination-in';
-  context.drawImage(createSelectionMask(selection), 0, 0);
+  context.drawImage(createSelectionMask(selection), selection.x - region.x, selection.y - region.y);
   return output;
 }
 

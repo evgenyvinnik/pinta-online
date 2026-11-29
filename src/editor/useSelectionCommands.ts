@@ -1,8 +1,9 @@
-import { useCallback, type MutableRefObject } from 'react';
+import { useCallback, useRef, type MutableRefObject } from 'react';
 import { context2d } from './canvasContext';
 import { cloneCanvas, makeCanvas } from './canvasUtils';
 import { drawFloatingPixels, makeLayer, paintLayer } from './layerSnapshots';
-import { canvasBlob, decodeImageFile } from './exportFormats';
+import { decodeImageFile } from './exportFormats';
+import { pastePlacement, readClipboardSelection, type ClipboardImage } from './clipboardImage';
 import { translationTransform } from './geometry';
 import {
   copySelectionToCanvas,
@@ -20,7 +21,6 @@ interface SelectionCommandDeps {
   dimensionsRef: MutableRefObject<{ width: number; height: number }>;
   selectionRef: MutableRefObject<Selection | null>;
   floatingPixelsRef: MutableRefObject<FloatingPixelsState | null>;
-  clipboardRef: MutableRefObject<HTMLCanvasElement | null>;
   /** The live selection as rendered state; the ref carries the same value for handlers. */
   selection: Selection | null;
   activeLayer: () => PaintLayer | undefined;
@@ -49,7 +49,6 @@ export function useSelectionCommands({
   dimensionsRef,
   selectionRef,
   floatingPixelsRef,
-  clipboardRef,
   selection,
   activeLayer,
   primary,
@@ -66,6 +65,8 @@ export function useSelectionCommands({
   updateSelection,
   updateFloatingPixels,
 }: SelectionCommandDeps) {
+  const clipboardRef = useRef<ClipboardImage | null>(null);
+  const getClipboardImage = useCallback(() => clipboardRef.current, []);
   const selectAll = useCallback(() => {
     commitPendingEditsRef.current();
     updateSelection({
@@ -83,62 +84,63 @@ export function useSelectionCommands({
     pushHistoryRef.current('Deselect');
   }, [commitPendingEditsRef, pushHistoryRef, selectionRef, updateSelection]);
 
+  const copyFromCanvas = useCallback(
+    (source: HTMLCanvasElement) => {
+      const target = selection ?? {
+        tool: 'rectangle-select' as const,
+        start: { x: 0, y: 0 },
+        end: { x: source.width, y: source.height },
+      };
+      const bounds = normalizeSelection(target, source.width, source.height);
+      const x = Math.max(0, bounds.x);
+      const y = Math.max(0, bounds.y);
+      const width = Math.min(source.width, bounds.x + bounds.width) - x;
+      const height = Math.min(source.height, bounds.y + bounds.height) - y;
+      if (width < 1 || height < 1) return false;
+      // Selections are replaced on edit. Take an independent copy of the mutable raster mask.
+      clipboardRef.current = {
+        canvas: copySelectionToCanvas(source, bounds, { x, y, width, height }),
+        selection: { ...target, mask: target.mask && cloneCanvas(target.mask) },
+      };
+      setClipboardSize({ width, height });
+      setHasClipboard(true);
+      return true;
+    },
+    [selection, setClipboardSize, setHasClipboard],
+  );
+
   const copySelection = useCallback(() => {
     const layer = activeLayer();
     if (!layer) return false;
-    const source = cloneCanvas(layer.canvas);
     const floating = floatingPixelsRef.current;
-    if (floating?.layerId === layer.id) drawFloatingPixels(context2d(source), floating);
-    const target = selection ?? {
-      tool: 'rectangle-select' as const,
-      start: { x: 0, y: 0 },
-      end: { x: dimensionsRef.current.width, y: dimensionsRef.current.height },
-    };
-    const bounds = normalizeSelection(target, dimensionsRef.current.width, dimensionsRef.current.height);
-    if (bounds.width < 1 || bounds.height < 1) return false;
-    clipboardRef.current = copySelectionToCanvas(source, bounds);
-    setClipboardSize({ width: bounds.width, height: bounds.height });
-    setHasClipboard(true);
-    return true;
-  }, [activeLayer, clipboardRef, dimensionsRef, floatingPixelsRef, selection, setClipboardSize, setHasClipboard]);
+    if (floating?.layerId !== layer.id) return copyFromCanvas(layer.canvas);
+    const source = cloneCanvas(layer.canvas);
+    drawFloatingPixels(context2d(source), floating);
+    return copyFromCanvas(source);
+  }, [activeLayer, copyFromCanvas, floatingPixelsRef]);
 
   const copyMerged = useCallback(() => {
     commitPendingEditsRef.current();
     const composite = makeCanvas(dimensionsRef.current.width, dimensionsRef.current.height);
     const context = context2d(composite);
     for (const layer of layersRef.current) paintLayer(context, layer);
-    const target = selection ?? {
-      tool: 'rectangle-select' as const,
-      start: { x: 0, y: 0 },
-      end: { x: dimensionsRef.current.width, y: dimensionsRef.current.height },
-    };
-    const bounds = normalizeSelection(target, dimensionsRef.current.width, dimensionsRef.current.height);
-    if (bounds.width < 1 || bounds.height < 1) return false;
-    clipboardRef.current = copySelectionToCanvas(composite, bounds);
-    setClipboardSize({ width: bounds.width, height: bounds.height });
-    setHasClipboard(true);
-    return true;
-  }, [clipboardRef, commitPendingEditsRef, dimensionsRef, layersRef, selection, setClipboardSize, setHasClipboard]);
-
-  const clipboardPngBlob = useCallback(async () => {
-    const clipboard = clipboardRef.current;
-    return clipboard ? canvasBlob(clipboard, 'image/png') : null;
-  }, [clipboardRef]);
+    return copyFromCanvas(composite);
+  }, [commitPendingEditsRef, copyFromCanvas, dimensionsRef, layersRef]);
 
   const importClipboardImage = useCallback(
-    async (blob: Blob) => {
+    async (blob: Blob, html = '') => {
       const name = blob instanceof File && blob.name ? blob.name : 'Clipboard Image.png';
       const file = blob instanceof File ? blob : new File([blob], name, { type: blob.type || 'image/png' });
       const opened = await decodeImageFile(file);
       const canvas = makeCanvas(opened.width, opened.height);
       const context = context2d(canvas);
       for (const layer of opened.layers) paintLayer(context, layer);
-      clipboardRef.current = canvas;
+      clipboardRef.current = { canvas, selection: await readClipboardSelection(html, canvas.width, canvas.height) };
       setClipboardSize({ width: canvas.width, height: canvas.height });
       setHasClipboard(true);
       return { width: canvas.width, height: canvas.height };
     },
-    [clipboardRef, setClipboardSize, setHasClipboard],
+    [setClipboardSize, setHasClipboard],
   );
 
   const eraseCurrentSelection = useCallback(
@@ -170,9 +172,10 @@ export function useSelectionCommands({
   const paste = useCallback(
     (expandCanvas = false) => {
       commitPendingEditsRef.current();
-      const clipboard = clipboardRef.current;
+      const image = clipboardRef.current;
       let layer = activeLayer();
-      if (!clipboard || !layer) return false;
+      if (!image || !layer) return false;
+      const clipboard = image.canvas;
       if (
         expandCanvas &&
         (clipboard.width > dimensionsRef.current.width || clipboard.height > dimensionsRef.current.height)
@@ -192,28 +195,19 @@ export function useSelectionCommands({
         setLayerList(next);
         layer = next.find((candidate) => candidate.id === layer!.id)!;
       }
-      const bounds = selection
-        ? normalizeSelection(selection, dimensionsRef.current.width, dimensionsRef.current.height)
-        : null;
-      const x = bounds?.x ?? Math.round((dimensionsRef.current.width - clipboard.width) / 2);
-      const y = bounds?.y ?? Math.round((dimensionsRef.current.height - clipboard.height) / 2);
+      const placement = pastePlacement(image, selection, dimensionsRef.current.width, dimensionsRef.current.height);
       setTool('move-pixels');
-      updateSelection({
-        tool: 'rectangle-select',
-        start: { x, y },
-        end: { x: x + clipboard.width, y: y + clipboard.height },
-      });
+      updateSelection(placement.selection);
       updateFloatingPixels({
         layerId: layer.id,
         canvas: cloneCanvas(clipboard),
-        transform: translationTransform(x, y),
+        transform: translationTransform(placement.x, placement.y),
       });
       pushHistory('Paste');
       return true;
     },
     [
       activeLayer,
-      clipboardRef,
       commitPendingEditsRef,
       dimensionsRef,
       layersRef,
@@ -230,8 +224,9 @@ export function useSelectionCommands({
   const pasteIntoNewLayer = useCallback(
     (expandCanvas = false) => {
       commitPendingEditsRef.current();
-      const clipboard = clipboardRef.current;
-      if (!clipboard) return false;
+      const image = clipboardRef.current;
+      if (!image) return false;
+      const clipboard = image.canvas;
       setTool('move-pixels');
       const oldWidth = dimensionsRef.current.width;
       const oldHeight = dimensionsRef.current.height;
@@ -242,11 +237,7 @@ export function useSelectionCommands({
         ? Math.max(dimensionsRef.current.height, clipboard.height)
         : dimensionsRef.current.height;
       const layer = makeLayer(nextWidth, nextHeight, 'Pasted Layer');
-      const bounds = selection
-        ? normalizeSelection(selection, dimensionsRef.current.width, dimensionsRef.current.height)
-        : null;
-      const x = bounds?.x ?? Math.round((nextWidth - clipboard.width) / 2);
-      const y = bounds?.y ?? Math.round((nextHeight - clipboard.height) / 2);
+      const placement = pastePlacement(image, selection, nextWidth, nextHeight);
       const activeIndex = layersRef.current.findIndex((candidate) => candidate.id === activeLayerIdRef.current);
       const next =
         expandCanvas && (nextWidth !== dimensionsRef.current.width || nextHeight !== dimensionsRef.current.height)
@@ -265,22 +256,17 @@ export function useSelectionCommands({
       setLayerList(next);
       setActiveLayerId(layer.id);
       activeLayerIdRef.current = layer.id;
-      updateSelection({
-        tool: 'rectangle-select',
-        start: { x, y },
-        end: { x: x + clipboard.width, y: y + clipboard.height },
-      });
+      updateSelection(placement.selection);
       updateFloatingPixels({
         layerId: layer.id,
         canvas: cloneCanvas(clipboard),
-        transform: translationTransform(x, y),
+        transform: translationTransform(placement.x, placement.y),
       });
       pushHistory('Paste Into New Layer', next);
       return true;
     },
     [
       activeLayerIdRef,
-      clipboardRef,
       commitPendingEditsRef,
       dimensionsRef,
       layersRef,
@@ -296,10 +282,10 @@ export function useSelectionCommands({
   );
 
   const pasteIntoNewImage = useCallback(() => {
-    const clipboard = clipboardRef.current;
-    if (!clipboard) return false;
-    return newDocumentFromCanvas(clipboard, 'Pasted Image');
-  }, [clipboardRef, newDocumentFromCanvas]);
+    const image = clipboardRef.current;
+    if (!image) return false;
+    return newDocumentFromCanvas(image.canvas, 'Pasted Image');
+  }, [newDocumentFromCanvas]);
 
   const fillSelection = useCallback(() => {
     commitPendingEditsRef.current();
@@ -354,7 +340,7 @@ export function useSelectionCommands({
     deselect,
     copySelection,
     copyMerged,
-    clipboardPngBlob,
+    getClipboardImage,
     importClipboardImage,
     eraseCurrentSelection,
     cutSelection,

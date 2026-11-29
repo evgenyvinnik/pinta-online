@@ -69,6 +69,27 @@ function autoLevelsPpm(name: string) {
   };
 }
 
+async function installImageClipboard(page: Page) {
+  // Linux CI runs an isolated desktop. Exercise Chromium's real HTML sanitizer there.
+  // Elsewhere, keep these tests independent of the developer's system clipboard.
+  if (process.env.CI && process.platform === 'linux' && page.context().browser()?.browserType().name() === 'chromium') {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    return;
+  }
+  await page.evaluate(() => {
+    let items: ClipboardItem[] = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        write: async (incoming: ClipboardItem[]) => {
+          items = incoming;
+        },
+        read: async () => items,
+      },
+    });
+  });
+}
+
 async function openTopMenu(page: Page, name: string) {
   await page.keyboard.press('Escape');
   const button = page.locator(`.macos-menu-button[data-menu-name="${name.toLowerCase()}"]`);
@@ -1603,7 +1624,130 @@ test.describe('documents and image ingress', () => {
       .poll(() =>
         page.evaluate(() => (window as typeof window & { __pintaClipboardTypes?: string[] }).__pintaClipboardTypes),
       )
-      .toEqual(['image/png']);
+      .toContain('image/png');
+  });
+
+  test('round-trips a lasso through the clipboard and clamps it on a smaller layer', async ({ page }) => {
+    await installImageClipboard(page);
+    const shell = page.locator('.app-shell');
+    await page.getByRole('button', { name: 'Lasso Select', exact: true }).click();
+    await page.getByLabel('Lasso Mode').selectOption('polygon');
+    const bounds = (await page.locator('.canvas-stack').boundingBox())!;
+    for (const [x, y] of [
+      [120, 110],
+      [180, 110],
+      [120, 150],
+    ]) {
+      await page.mouse.click(bounds.x + x, bounds.y + y);
+    }
+    await page.keyboard.press('Enter');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '120,110,60,40');
+    await page.keyboard.press('Control+Shift+C');
+    await expect
+      .poll(() => page.evaluate(async () => (await navigator.clipboard.read())[0]?.types))
+      .toContain('text/html');
+
+    await page.locator('input[type="file"][multiple]').setInputFiles(ppm('smaller.ppm', 90, 60, [255, 255, 255]));
+    await expect(shell).toHaveAttribute('data-active-document', 'smaller.ppm');
+    await page.keyboard.press('Control+Shift+V');
+    await expect(page.locator('.history-row.active')).toContainText('Paste Into New Layer');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '30,20,60,40');
+    await page.keyboard.press('Control+Z');
+    await expect(shell).toHaveAttribute('data-has-floating-pixels', 'false');
+    await page.keyboard.press('Control+Shift+Z');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '30,20,60,40');
+    await page.keyboard.press('Backspace');
+    await expect(page.locator('.history-row.active')).toContainText('Fill Selection');
+    const sample = () =>
+      page
+        .locator('.canvas-stack canvas')
+        .first()
+        .evaluate((canvas: HTMLCanvasElement) => {
+          const ctx = canvas.getContext('2d')!;
+          return [
+            [38, 27],
+            [83, 54],
+          ].map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data]);
+        });
+    await expect.poll(sample).toEqual([
+      [0, 0, 0, 255],
+      [255, 255, 255, 255],
+    ]);
+
+    // An external application can copy exactly the same PNG without the Pinta geometry.
+    await page.evaluate(async () => {
+      const [item] = await navigator.clipboard.read();
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': await item.getType('image/png') })]);
+    });
+    await page.keyboard.press('Control+D');
+    await page.keyboard.press('Control+V');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '15,10,60,40');
+  });
+
+  test('clips clipboard pixels at the source edge while preserving the original ellipse', async ({ page }) => {
+    await installImageClipboard(page);
+    const shell = page.locator('.app-shell');
+    await page.getByRole('button', { name: 'Ellipse Select', exact: true }).click();
+    const bounds = (await page.locator('.canvas-stack').boundingBox())!;
+    await page.mouse.move(bounds.x + 5, bounds.y + 30);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 25, bounds.y + 50, { steps: 3 });
+    await page.mouse.up();
+    await page.getByRole('button', { name: 'Move Selection', exact: true }).click();
+    await page.keyboard.press('Control+ArrowLeft');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '-5,30,20,20');
+    await page.keyboard.press('Control+C');
+    await expect
+      .poll(() =>
+        page.evaluate(async () => {
+          const [item] = await navigator.clipboard.read();
+          if (!item) return null;
+          const bitmap = await createImageBitmap(await item.getType('image/png'));
+          const size = [bitmap.width, bitmap.height];
+          bitmap.close();
+          return size;
+        }),
+      )
+      .toEqual([15, 20]);
+    await page.keyboard.press('Control+D');
+    await page.keyboard.press('Control+V');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '-5,30,20,20');
+  });
+
+  test('restores the hole in a copied wand mask after pasting', async ({ page }) => {
+    await installImageClipboard(page);
+    const shell = page.locator('.app-shell');
+    await page.locator('input[type="file"][multiple]').setInputFiles(objectPpm('mask.ppm'));
+    await expect(shell).toHaveAttribute('data-active-document', 'mask.ppm');
+    await page.getByRole('button', { name: 'Magic Wand Select', exact: true }).click();
+    const bounds = (await page.locator('.canvas-stack').boundingBox())!;
+    await page.mouse.click(bounds.x + 5, bounds.y + 5);
+    await page.keyboard.press('Control+X');
+    await expect
+      .poll(() => page.evaluate(async () => (await navigator.clipboard.read())[0]?.types))
+      .toContain('text/html');
+    await page.keyboard.press('Control+D');
+    await page.keyboard.press('Control+V');
+    await expect(shell).toHaveAttribute('data-selection-bounds', '0,0,80,60');
+    await page.keyboard.press('Backspace');
+    await expect(page.locator('.history-row.active')).toContainText('Fill Selection');
+    await expect
+      .poll(() =>
+        page
+          .locator('.canvas-stack canvas')
+          .first()
+          .evaluate((canvas: HTMLCanvasElement) => {
+            const ctx = canvas.getContext('2d')!;
+            return [
+              [5, 5],
+              [30, 25],
+            ].map(([x, y]) => [...ctx.getImageData(x, y, 1, 1).data]);
+          }),
+      )
+      .toEqual([
+        [0, 0, 0, 255],
+        [220, 40, 30, 255],
+      ]);
   });
 
   test('escapes a workspace that cannot be restored without overwriting it', async ({ page }) => {
@@ -1726,8 +1870,10 @@ test.describe('documents and image ingress', () => {
     await expect(page.getByRole('button', { name: 'Rectangle Select', exact: true })).toHaveClass(/active/);
     await expect(page.getByRole('alertdialog', { name: 'Image cannot be pasted' })).toBeHidden();
 
-    // Paste falls back to Pinta's clipboard and lands in the movable float.
+    // Clear the selection so the only possible source for the paste position is the clipboard.
+    await page.keyboard.press('Control+D');
     await page.keyboard.press('Control+V');
+    await expect(page.locator('.app-shell')).toHaveAttribute('data-selection-bounds', selectionBefore!);
     await expect(page.getByRole('alertdialog', { name: 'Image cannot be pasted' })).toBeHidden();
     await expect(page.locator('.history-row.active')).toContainText('Paste');
     await expect(page.locator('.app-shell')).toHaveAttribute('data-has-floating-pixels', 'true');
