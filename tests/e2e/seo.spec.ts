@@ -1,6 +1,10 @@
 import { expect, test } from '../pageErrors';
 import { readFileSync } from 'node:fs';
 
+// Link-preview crawlers read the delivered HTML. Booting each editor also starts icon fetches
+// that Firefox can report as service-worker errors when the test navigates to the next URL.
+const shareCardTest = test.extend({ javaScriptEnabled: false });
+
 const packageMetadata = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
   version: string;
 };
@@ -466,7 +470,7 @@ test.describe('search and sharing metadata', () => {
     await popup.close();
   });
 
-  test('publishes a share card with every link, on every public surface', async ({ page, request }) => {
+  shareCardTest('publishes a share card with every link, on every public surface', async ({ page, request }) => {
     // A link to any of these can be pasted into a chat or a post. Without complete card metadata
     // that arrives as a bare URL, and a card whose image 404s is worse than none at all: the
     // platforms cache the failure.
@@ -564,17 +568,14 @@ test.describe('search and sharing metadata', () => {
 
     // The declared dimensions have to be the real ones: a platform that crops to them shows a
     // stretched or truncated card.
-    const measured = await page.evaluate(
-      (urls) =>
-        Promise.all(
-          urls.map(async (url) => {
-            const image = new Image();
-            image.src = url;
-            await image.decode();
-            return { url, width: image.naturalWidth, height: image.naturalHeight };
-          }),
-        ),
-      images,
+    await page.setContent(images.map((url) => `<img src="${url}">`).join(''), { waitUntil: 'load' });
+    await expect(page.locator('img')).toHaveCount(images.length);
+    const measured = await page.locator('img').evaluateAll((elements: HTMLImageElement[]) =>
+      elements.map((image) => ({
+        url: image.getAttribute('src')!,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+      })),
     );
     for (const { url, width, height } of measured) {
       expect({ url, width, height }).toEqual({ url, width: 1200, height: 630 });
